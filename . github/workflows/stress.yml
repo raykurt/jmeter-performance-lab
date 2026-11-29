@@ -1,0 +1,130 @@
+name: Stress and Spike Tests
+
+# Heavier than the regular performance run, so it is started by hand or once a week (not on every push).
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Concurrent users per stress step (comma separated)"
+        default: "10,25,50,100"
+      step_duration:
+        description: "Seconds per step"
+        default: "30"
+  schedule:
+    - cron: "30 2 * * 1" # Mondays 02:30 UTC
+
+env:
+  JMETER_VERSION: 5.6.3
+  P95_LIMIT_MS: 200
+  MAX_ERROR_PCT: 1
+
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: perflab
+          POSTGRES_USER: perflab
+          POSTGRES_PASSWORD: perflab
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U perflab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Build the application
+        run: mvn -B -q package -DskipTests
+
+      - name: Start the application (seeds 1,000,000 rows on first start)
+        run: |
+          nohup java -jar target/performance-lab.jar > app.log 2>&1 &
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:8080/actuator/health > /dev/null; then echo "App is up"; exit 0; fi
+            sleep 2
+          done
+          echo "App did not start"; cat app.log; exit 1
+
+      # Stress the fixed version: the question here is "how far does it scale", not "is it slow".
+      - name: Add the index on person.email
+        env:
+          PGPASSWORD: perflab
+        run: psql -h localhost -U perflab -d perflab -f sql/add-index.sql
+
+      - name: Cache JMeter
+        id: cache-jmeter
+        uses: actions/cache@v4
+        with:
+          path: apache-jmeter-${{ env.JMETER_VERSION }}
+          key: jmeter-${{ env.JMETER_VERSION }}
+
+      - name: Install JMeter (only when not cached)
+        if: steps.cache-jmeter.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: |
+          for url in \
+            "https://dlcdn.apache.org/jmeter/binaries/apache-jmeter-${JMETER_VERSION}.tgz" \
+            "https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-${JMETER_VERSION}.tgz"; do
+            if curl -sSfL --retry 3 --connect-timeout 20 --max-time 180 "$url" -o jmeter.tgz; then break; fi
+          done
+          tar xzf jmeter.tgz
+
+      - name: Add JMeter to PATH
+        run: |
+          echo "$PWD/apache-jmeter-${JMETER_VERSION}/bin" >> "$GITHUB_PATH"
+          mkdir -p results reports
+
+      - name: Warm-up run (results are not used)
+        run: jmeter -n -t jmeter/person-api-load.jmx -l results/warmup.jtl -Jreaders=2 -Jwriters=0 -Jduration=10
+
+      - name: Stress test (load raised step by step)
+        env:
+          STEPS: ${{ inputs.steps || '10,25,50,100' }}
+          STEP_DURATION: ${{ inputs.step_duration || '30' }}
+        run: |
+          IFS=',' read -ra USERS <<< "$STEPS"
+          for users in "${USERS[@]}"; do
+            users="$(echo "$users" | tr -d ' ')"
+            echo "::group::Step with $users concurrent users"
+            jmeter -n -t jmeter/person-api-load.jmx -l "results/stress-${users}.jtl" \
+              -Jreaders="$users" -Jwriters=0 -Jrampup=5 -Jduration="$STEP_DURATION"
+            echo "::endgroup::"
+          done
+
+      - name: Spike test (100 users within 1 second)
+        run: >
+          jmeter -n -t jmeter/person-api-load.jmx -l results/spike.jtl -e -o reports/spike
+          -Jreaders=100 -Jwriters=0 -Jrampup=1 -Jduration=20
+
+      - name: Capacity report and gate
+        run: >
+          python3 scripts/capacity.py
+          --steps "results/stress-*.jtl"
+          --spike results/spike.jtl
+          --p95-limit "$P95_LIMIT_MS"
+          --max-error-pct "$MAX_ERROR_PCT"
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: stress-reports
+          path: |
+            results/
+            reports/
+            app.log
+          retention-days: 14
