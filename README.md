@@ -12,7 +12,7 @@ The pipeline finds a real bottleneck, fixes it, and proves the fix with numbers:
 4. Load test again → compare Average, Median, P90, P95, P99, throughput and error rate
 5. A **performance gate** fails the build if P95 goes above the limit
 
-The regular performance run executes in **GitHub Actions** on every push; stress and spike tests run weekly and on demand.
+Everything runs in **GitHub Actions**: the performance run on demand (**Actions → Performance Tests → Run workflow**), stress and spike tests weekly and on demand.
 
 ## What it shows
 
@@ -36,16 +36,32 @@ The regular performance run executes in **GitHub Actions** on every push; stress
 
 ## Results
 
-The latest numbers are in the **Summary** page of each [GitHub Actions run](https://github.com/raykurt/jmeter-performance-lab/actions),
-and the full JMeter HTML dashboards are in the `jmeter-reports` artifact. Exact values vary slightly from run to run.
+Numbers from a GitHub Actions run (they vary slightly from run to run). Every run's numbers are on its **Summary**
+page in [GitHub Actions](https://github.com/raykurt/jmeter-performance-lab/actions), and the full JMeter HTML
+dashboards are in the `jmeter-reports` artifact.
 
-| Request | P95 before index | P95 after index |
-|---|---:|---:|
-| Search person by email | ~697 ms | ~3 ms |
-| Get person by id (baseline) | _from CI_ | _from CI_ |
-| Create person (write) | about the same before and after (±3 %) | |
+| Request | P95 before index | P95 after index | Change |
+|---|---:|---:|---|
+| Search person by email | 351 ms | 2 ms | **176x faster** |
+| Get person by id (baseline) | 10 ms | 2 ms | 5x faster |
+| Create person (write) | 3 ms | 3 ms | no change |
 
-User journey (after the index): **0 % errors**, P95 about **7 ms**.
+| Throughput | Before index | After index | Change |
+|---|---:|---:|---|
+| Readers (search + get by id) | ~44 req/s | ~4,660 req/s | ~105x more |
+| Writers (create) | ~3,830 req/s | ~3,520 req/s | ~8 % less |
+
+User journey with correlation (after the index): P95 **10 ms**, **0 % errors**.
+
+What the numbers say:
+
+- **The slow query slowed everything down.** *Get person by id* does not use the email index, yet its P95 dropped
+  from 10 ms to 2 ms: the full-table scans kept the database and the connection pool busy, so fast queries waited
+  in the queue too.
+- **Throughput matters as much as latency.** The same 10 users handle ~105x more requests per second once they
+  stop waiting for table scans.
+- **The index has a small cost on writes.** Insert latency is unchanged, but write throughput drops by ~8 % because
+  every insert also updates the index. A good trade-off for a 105x gain on reads, and measured instead of assumed.
 
 Load profile: 10 readers, 5 writers and 5 journey users, 5 s ramp-up, 30 s per run.
 
